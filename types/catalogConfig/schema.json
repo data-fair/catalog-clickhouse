@@ -1,0 +1,80 @@
+{
+  "$id": "https://github.com/data-fair/catalog-clickhouse/catalog-config",
+  "x-exports": ["types", "validate", "schema"],
+  "title": "ClickHouseConfig",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["url"],
+  "properties": {
+    "url": {
+      "type": "string",
+      "title": "URL",
+      "x-i18n-title": {
+        "fr": "URL"
+      },
+      "description": "The ClickHouse HTTP(S) endpoint. Use port 8123 for plain HTTP, 8443 for HTTPS (ClickHouse Cloud). Credentials must be set in the dedicated fields, not in the URL",
+      "x-i18n-description": {
+        "fr": "L'adresse HTTP(S) de ClickHouse. Utilisez le port 8123 en HTTP, 8443 en HTTPS (ClickHouse Cloud). Les identifiants doivent être renseignés dans les champs dédiés, pas dans l'URL"
+      },
+      "pattern": "^https?://",
+      "examples": ["http://localhost:8123", "https://my-service.clickhouse.cloud:8443"]
+    },
+    "username": {
+      "type": "string",
+      "title": "User",
+      "x-i18n-title": {
+        "fr": "Utilisateur"
+      },
+      "description": "The ClickHouse user. Defaults to \"default\" when empty",
+      "x-i18n-description": {
+        "fr": "L'utilisateur ClickHouse. Vaut \"default\" si vide"
+      },
+      "default": "default"
+    },
+    "password": {
+      "type": "string",
+      "title": "Password",
+      "x-i18n-title": {
+        "fr": "Mot de passe"
+      },
+      "description": "The password associated with the ClickHouse user. Leave empty if the user has no password",
+      "x-i18n-description": {
+        "fr": "Le mot de passe associé à l'utilisateur ClickHouse. Laisser vide si l'utilisateur n'a pas de mot de passe"
+      },
+      "layout": {
+        "props": {
+          "type": "password",
+          "autocomplete": "suppress"
+        }
+      }
+    },
+    "database": {
+      "type": "string",
+      "title": "Database",
+      "x-i18n-title": {
+        "fr": "Base de données"
+      },
+      "description": "Optional. When set, the catalog only exposes this database instead of listing all accessible databases",
+      "x-i18n-description": {
+        "fr": "Optionnel. Si renseigné, le catalogue n'expose que cette base au lieu de lister toutes les bases accessibles"
+      }
+    },
+    "dataFairApiKey": {
+      "type": "string",
+      "title": "Data Fair API key",
+      "x-i18n-title": {
+        "fr": "Clé d'API Data Fair"
+      },
+      "description": "Optional. Used only to publish private datasets: a Data Fair API key with read access to the datasets. Leave empty to publish public datasets only",
+      "x-i18n-description": {
+        "fr": "Optionnel. Utilisée uniquement pour publier des jeux de données privés : une clé d'API Data Fair ayant le droit de lecture sur les jeux de données. Laisser vide pour ne publier que des jeux de données publics"
+      },
+      "layout": {
+        "props": {
+          "type": "password",
+          "autocomplete": "suppress"
+        }
+      }
+    }
+  }
+}
