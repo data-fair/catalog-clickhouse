@@ -2,8 +2,8 @@ import type { ClickHouseClient } from '@clickhouse/client'
 import type { ClickHouseConfig } from '#types'
 import type { ListContext, Folder, CatalogPlugin } from '@data-fair/types-catalogs'
 import type { ClickHouseCapabilities } from './capabilities.ts'
-import { queryRows, withClickHouseClient } from './connection.ts'
-import { folderSegments } from './ids.ts'
+import { assertDatabaseAllowed, queryRows, withClickHouseClient } from './connection.ts'
+import { OLD_TABLE_PREFIX, TEMP_TABLE_PREFIX, folderSegments } from './ids.ts'
 
 type ResourceList = Awaited<ReturnType<CatalogPlugin['list']>>['results']
 type ResourceItem = Extract<ResourceList[number], { type: 'resource' }>
@@ -37,15 +37,21 @@ const listDatabases = async (client: ClickHouseClient): Promise<Folder[]> => {
     .map(row => folder(row.name, row.name))
 }
 
+/**
+ * The inner tables of materialized views (".inner.", ".inner_id.") and the
+ * tables a publication creates while it runs (see TEMP_TABLE_PREFIX) are hidden.
+ */
 const listTables = async (client: ClickHouseClient, database: string): Promise<ResourceItem[]> => {
   const rows = await queryRows<TableRow>(client, `
     SELECT name, comment, metadata_modification_time
     FROM system.tables
     WHERE database = {database: String}
       AND is_temporary = 0
-      AND name NOT LIKE '.inner%'
+      AND NOT startsWith(name, '.inner')
+      AND NOT startsWith(name, {tempPrefix: String})
+      AND NOT startsWith(name, {oldPrefix: String})
     ORDER BY name
-  `, { database }, { date_time_output_format: 'iso' })
+  `, { database, tempPrefix: TEMP_TABLE_PREFIX, oldPrefix: OLD_TABLE_PREFIX }, { date_time_output_format: 'iso' })
   return rows.map(row => resource(database, row))
 }
 
@@ -79,6 +85,7 @@ export const list = async ({ catalogConfig, secrets, params }: ListContext<Click
     }
 
     if (segments.length === 1) {
+      assertDatabaseAllowed(catalogConfig, segments[0])
       resources = await listTables(client, segments[0])
       return
     }

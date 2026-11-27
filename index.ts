@@ -1,6 +1,7 @@
 import type CatalogPlugin from '@data-fair/types-catalogs'
 import { type ClickHouseConfig, configSchema, assertConfigValid } from '#types'
 import { type ClickHouseCapabilities, capabilities } from './lib/capabilities.ts'
+import i18n from './lib/i18n.ts'
 
 // Since the plugin is very frequently imported, each function is imported on demand,
 // instead of loading the entire plugin.
@@ -34,6 +35,7 @@ const plugin: CatalogPlugin<ClickHouseConfig, ClickHouseCapabilities> = {
 
   metadata: {
     title: 'ClickHouse',
+    i18n,
     capabilities
   },
   configSchema,

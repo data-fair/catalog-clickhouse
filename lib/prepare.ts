@@ -2,8 +2,7 @@ import type { ClickHouseConfig } from '#types'
 import type { PrepareContext } from '@data-fair/types-catalogs'
 import type { ClickHouseCapabilities } from './capabilities.ts'
 import { queryRows, withClickHouseClient } from './connection.ts'
-
-const MASK = '********'
+import { MASK } from './ids.ts'
 
 /**
  * Move a secret out of the catalog config: store the plain value in secrets
@@ -54,8 +53,8 @@ export default async ({ catalogConfig, secrets }: PrepareContext<ClickHouseConfi
       }
     })
   } catch (error) {
-    console.error('Connection test failed:', error)
-    throw new Error('Connection test failed', { cause: error })
+    // the message is shown in the catalog form: keep the reason (refused address, wrong password...)
+    throw new Error(`Connection test failed: ${(error as Error)?.message ?? error}`, { cause: error })
   }
 
   return {

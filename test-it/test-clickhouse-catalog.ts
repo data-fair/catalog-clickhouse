@@ -270,7 +270,12 @@ describe('clickhouse catalog', () => {
       assert.equal((table as any).format, 'csv')
       assert.equal((table as any).description, 'Table 1')
       assert.equal((table as any).updatedAt, '2024-01-02T03:04:05.000Z')
-      assert.ok(queries.some(q => q.query.includes("name NOT LIKE '.inner%'")))
+      const tablesQuery = queries.find(q => q.query.includes('FROM system.tables'))!
+      assert.match(tablesQuery.query, /NOT startsWith\(name, '\.inner'\)/)
+      assert.deepEqual(
+        [tablesQuery.query_params?.tempPrefix, tablesQuery.query_params?.oldPrefix],
+        ['__df_tmp_', '__df_old_']
+      )
       assert.ok(queries.some(q => q.clickhouse_settings?.date_time_output_format === 'iso'))
     })
 
@@ -299,6 +304,14 @@ describe('clickhouse catalog', () => {
       const res = await plugin.list!({ catalogConfig, secrets, params: { currentFolderId: 'db1', q: 'view' } })
       assert.equal(res.count, 1)
       assert.equal(res.results[0].title, 'view1')
+    })
+
+    it('should refuse a database other than the configured one', async () => {
+      const plugin = await getPlugin()
+      await assert.rejects(
+        plugin.list!({ catalogConfig: { ...catalogConfig, database: 'db1' }, secrets, params: { currentFolderId: 'other' } }),
+        /not exposed by this catalog/
+      )
     })
 
     it('should reject an invalid folder id', async () => {
@@ -330,16 +343,72 @@ describe('clickhouse catalog', () => {
       const lines = content.trim().split('\n')
       assert.equal(lines[0], 'ID,PRICE,ACTIVE,CREATED,UPDATED,NAME,TAGS')
       assert.equal(lines[1], '1,1.50,true,2024-01-01,2024-01-02T03:04:05.000Z,a,"[""x"",""y""]"')
+      // data-fair matches the CSV columns with the schema by their escaped (lower case) key
       assert.deepEqual(res.schema, [
-        { key: 'ID', type: 'integer', 'x-originalName': 'ID' },
-        { key: 'PRICE', type: 'number', 'x-originalName': 'PRICE' },
-        { key: 'ACTIVE', type: 'boolean', 'x-originalName': 'ACTIVE' },
-        { key: 'CREATED', type: 'string', format: 'date', 'x-originalName': 'CREATED' },
-        { key: 'UPDATED', type: 'string', format: 'date-time', 'x-originalName': 'UPDATED' },
-        { key: 'NAME', type: 'string', 'x-originalName': 'NAME' },
-        { key: 'TAGS', type: 'string', 'x-originalName': 'TAGS' }
+        { key: 'id', type: 'integer', 'x-originalName': 'ID' },
+        { key: 'price', type: 'number', 'x-originalName': 'PRICE' },
+        { key: 'active', type: 'boolean', 'x-originalName': 'ACTIVE' },
+        { key: 'created', type: 'string', format: 'date', 'x-originalName': 'CREATED' },
+        { key: 'updated', type: 'string', format: 'date-time', 'x-originalName': 'UPDATED' },
+        { key: 'name', type: 'string', 'x-originalName': 'NAME' },
+        { key: 'tags', type: 'string', 'x-originalName': 'TAGS' }
       ])
+      const columnsQuery = queries.find(q => q.query.includes('system.columns'))!
+      assert.match(columnsQuery.query, /default_kind != 'EPHEMERAL'/)
       assert.equal(closeCount, 1)
+    })
+
+    it('should rename the columns whose key is empty or already used', async () => {
+      const { exportColumns } = await import('../lib/download.ts')
+      const columns = exportColumns([
+        { name: 'ID', type: 'UInt8' },
+        { name: 'id', type: 'String' },
+        { name: '日本', type: 'String' },
+        { name: 'A B', type: 'String' },
+        { name: 'a_b', type: 'String' },
+        { name: 'n.a', type: 'Array(String)' }
+      ])
+      assert.deepEqual(columns.map(c => c.header), ['ID', 'id_2', 'column_3', 'A B', 'a_b_2', 'n.a'])
+      assert.deepEqual(columns.map(c => c.field.key), ['id', 'id_2', 'column_3', 'a_b', 'a_b_2', 'na'])
+      assert.deepEqual(columns.map(c => c.field['x-originalName']), ['ID', 'id', '日本', 'A B', 'a_b', 'n.a'])
+    })
+
+    it('should fail when ClickHouse writes an error row in the middle of the export', async () => {
+      const plugin = await getPlugin()
+      queryImpl = (params) => {
+        if (params.query.startsWith('SELECT `ID`')) {
+          return resultSet([importRows[0], { exception: 'Code: 395. DB::Exception: boom' }])
+        }
+        return defaultQuery(params)
+      }
+      await assert.rejects(
+        plugin.getResource!({
+          catalogConfig,
+          secrets,
+          importConfig: {},
+          resourceId: 'db1/table1',
+          tmpDir: './test-it/test-dl',
+          log: logFunctions,
+          update: { metadata: false, schema: false }
+        }),
+        /ClickHouse failed while exporting db1\.table1: Code: 395\. DB::Exception: boom/
+      )
+    })
+
+    it('should refuse a database other than the configured one', async () => {
+      const plugin = await getPlugin()
+      await assert.rejects(
+        plugin.getResource!({
+          catalogConfig: { ...catalogConfig, database: 'db1' },
+          secrets,
+          importConfig: {},
+          resourceId: 'other/table1',
+          tmpDir: './test-it/test-dl',
+          log: logFunctions,
+          update: { metadata: false, schema: false }
+        }),
+        /not exposed by this catalog/
+      )
     })
 
     it('should omit the schema when schema update is disabled', async () => {
@@ -377,6 +446,7 @@ describe('clickhouse catalog', () => {
     it('should map ClickHouse types to data-fair fields', async () => {
       const { clickHouseTypeToSchema } = await import('../lib/download.ts')
       assert.deepEqual(clickHouseTypeToSchema('Nullable(UInt64)'), { type: 'integer' })
+      assert.deepEqual(clickHouseTypeToSchema('Int128'), { type: 'string' })
       assert.deepEqual(clickHouseTypeToSchema('LowCardinality(String)'), { type: 'string' })
       assert.deepEqual(clickHouseTypeToSchema('Decimal(10,2)'), { type: 'number' })
       assert.deepEqual(clickHouseTypeToSchema('Bool'), { type: 'boolean' })
@@ -419,7 +489,7 @@ describe('clickhouse catalog', () => {
       assert.match(create!.query, /`price` Nullable\(Float64\)/)
       assert.match(create!.query, /`active` Nullable\(Bool\)/)
       assert.match(create!.query, /`created` Nullable\(Date32\)/)
-      assert.match(create!.query, /`updated` Nullable\(DateTime64\(3\)\)/)
+      assert.match(create!.query, /`updated` Nullable\(DateTime64\(3, 'UTC'\)\)/)
       assert.match(create!.query, /`tags` Nullable\(String\)/)
       assert.match(create!.query, /`weird_key` Nullable\(String\)/)
       assert.doesNotMatch(create!.query, /_geoshape/)
@@ -456,9 +526,63 @@ describe('clickhouse catalog', () => {
         { ...secrets, dataFairApiKey: 'df-key' }
       )
       assert.equal(res.remoteResource?.id, 'db1/my_dataset')
-      assert.equal(inserts.length, 2)
+      // both pages fit in one batch, so one INSERT
+      assert.equal(inserts.length, 1)
+      assert.deepEqual(inserts[0].values.map(v => v.label), ['A', 'B'])
       assert.equal(seenHeaders[0]['x-apiKey'], 'df-key')
-      assert.ok(queries.length > 0)
+      assert.equal(seenHeaders[1]['x-apiKey'], 'df-key')
+    })
+
+    it('should refuse a next link to another origin', async () => {
+      fetchImpl = async () => new Response(JSON.stringify({
+        results: [datasetRow],
+        next: 'https://evil.example/lines?after=abc'
+      }), { status: 200 })
+      await assert.rejects(
+        publish({ action: 'createResource', remoteFolder: { id: 'db1', title: 'db1' } }),
+        /Refusing to follow a next link outside of https:\/\/datafair\.example/
+      )
+      assert.ok(commands.some(c => c.query.startsWith('DROP TABLE IF EXISTS `db1`.`__df_tmp_')))
+    })
+
+    it('should retry a page after a server error or a truncated body', async () => {
+      const { timing } = await import('../lib/publications.ts')
+      timing.retryDelay = 1
+      const answers = [
+        () => new Response('busy', { status: 503 }),
+        () => new Response('{"results": [', { status: 200 }),
+        () => new Response(JSON.stringify({ results: [datasetRow], total: 1 }), { status: 200 })
+      ]
+      let call = 0
+      fetchImpl = async () => answers[call++]()
+      await publish({ action: 'createResource', remoteFolder: { id: 'db1', title: 'db1' } })
+      assert.equal(call, 3)
+      assert.equal(inserts.length, 1)
+    })
+
+    it('should store a multi-valued field as a string', async () => {
+      fetchImpl = async () => new Response(JSON.stringify({ results: [{ years: '2021; 2022' }] }), { status: 200 })
+      await publish(
+        { action: 'createResource', remoteFolder: { id: 'db1', title: 'db1' } },
+        { ...catalogDataset, schema: [{ key: 'years', type: 'integer', separator: '; ' }] }
+      )
+      const create = commands.find(c => c.query.startsWith('CREATE TABLE'))!
+      assert.match(create.query, /`years` Nullable\(String\)/)
+      assert.deepEqual(inserts[0].values, [{ years: '2021; 2022' }])
+    })
+
+    it('should reject a dataset with metadata only', async () => {
+      await assert.rejects(
+        publish({ action: 'createResource', remoteFolder: { id: 'db1', title: 'db1' } }, { ...catalogDataset, isMetaOnly: true }),
+        /metadata only/
+      )
+    })
+
+    it('should refuse a database other than the configured one', async () => {
+      await assert.rejects(
+        publish({ action: 'createResource', remoteFolder: { id: 'other', title: 'other' } }, catalogDataset, { ...catalogConfig, database: 'db1' }),
+        /not exposed by this catalog/
+      )
     })
 
     it('should replace an existing table atomically', async () => {
@@ -471,11 +595,32 @@ describe('clickhouse catalog', () => {
       }
       const res = await publish({ action: 'replaceResource', remoteResource: { id: 'db1/target' } })
       assert.equal(res.remoteResource?.id, 'db1/target')
+      const exchange = commands.find(c => c.query.startsWith('EXCHANGE TABLES'))
+      assert.ok(exchange)
+      assert.match(exchange!.query, /^EXCHANGE TABLES `db1`\.`__df_tmp_\w+` AND `db1`\.`target`$/)
+      // after the exchange, the temporary name holds the replaced table
+      const tempName = /`(__df_tmp_\w+)`/.exec(exchange!.query)![1]
+      assert.ok(commands.some(c => c.query === `DROP TABLE IF EXISTS \`db1\`.\`${tempName}\``))
+      assert.ok(!commands.some(c => c.query.startsWith('RENAME TABLE')))
+      assert.ok(inserts.length === 1)
+    })
+
+    it('should fall back on a double rename when the database does not support EXCHANGE', async () => {
+      fetchImpl = async () => new Response(JSON.stringify({ results: [datasetRow] }), { status: 200 })
+      queryImpl = (params) => {
+        if (params.query.includes('system.tables') && params.query.includes('name = {table: String}')) {
+          return resultSet([{ name: params.query_params!.table }])
+        }
+        return defaultQuery(params)
+      }
+      commandImpl = async (params) => {
+        if (params.query.startsWith('EXCHANGE')) throw Object.assign(new Error('EXCHANGE is not supported'), { code: '48' })
+      }
+      await publish({ action: 'replaceResource', remoteResource: { id: 'db1/target' } })
       const rename = commands.find(c => c.query.startsWith('RENAME TABLE') && c.query.includes('`target`'))
       assert.ok(rename)
       assert.match(rename!.query, /`db1`\.`target` TO `db1`\.`__df_old_/)
       assert.ok(commands.some(c => c.query.includes('DROP TABLE IF EXISTS `db1`.`__df_old_')))
-      assert.ok(inserts.length === 1)
     })
 
     it('should use a unique table name when the slug is already taken', async () => {

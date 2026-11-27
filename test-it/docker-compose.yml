@@ -1,0 +1,40 @@
+# ClickHouse servers for the integration tests (test-it/test-clickhouse-integration.ts).
+# 24.8 is the oldest version supported by @clickhouse/client 1.x, 26.8 a recent LTS:
+# they report a server error raised while streaming a result differently.
+# The integration tests start and stop these containers themselves, and are skipped
+# when Docker is not available.
+
+services:
+  clickhouse-24:
+    image: clickhouse/clickhouse-server:24.8
+    ports:
+      - "31823:8123"
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: s3cr3t
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    mem_limit: 1g
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8123/ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  clickhouse-26:
+    image: clickhouse/clickhouse-server:26.8
+    ports:
+      - "31826:8123"
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: s3cr3t
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    mem_limit: 1g
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8123/ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 60

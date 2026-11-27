@@ -9,7 +9,7 @@
     "check-types": "tsc",
     "lint": "eslint .",
     "prepare": "husky || true",
-    "test-base": "NODE_ENV=test EVENTS_LOG_LEVEL=alert node --experimental-test-module-mocks --disable-warning=ExperimentalWarning --test-force-exit --test-concurrency=1 --test",
+    "test-base": "NODE_ENV=test EVENTS_LOG_LEVEL=alert SSRF_PUBLIC_IPS=127.0.0.1,::1 node --experimental-test-module-mocks --disable-warning=ExperimentalWarning --test-force-exit --test-concurrency=1 --test",
     "test-only": "npm run test-base -- --test-only test-it/*.ts",
     "test": "npm run test-base test-it/*.ts",
     "quality": "npm run lint && npm run build-types && npm run check-types && npm run test && npm audit --omit=dev --audit-level=critical",
@@ -30,8 +30,10 @@
   "license": "AGPL-3.0-only",
   "dependencies": {
     "@clickhouse/client": "^1.25.0",
+    "@data-fair/lib-node": "^2.17.1",
     "@data-fair/lib-validation": "^1.0.2",
-    "csv-stringify": "^6.9.0"
+    "csv-stringify": "^6.9.0",
+    "slugify": "^1.6.9"
   },
   "devDependencies": {
     "@commitlint/cli": "^19.8.0",

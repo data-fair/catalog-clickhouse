@@ -3,14 +3,15 @@ import type { ClickHouseConfig } from '#types'
 import type {
   CatalogPlugin,
   DeletePublicationContext,
+  LogFunctions,
   Publication,
   PublishDatasetContext
 } from '@data-fair/types-catalogs'
 import type { ClickHouseCapabilities } from './capabilities.ts'
-import { queryRows, withClickHouseClient } from './connection.ts'
-import { quoteIdentifier, resourceParts } from './ids.ts'
+import { assertDatabaseAllowed, queryRows, withClickHouseClient } from './connection.ts'
+import { MASK, OLD_TABLE_PREFIX, TEMP_TABLE_PREFIX, qualifiedName, quoteIdentifier, resourceParts } from './ids.ts'
 
-type DataFairField = { key: string, type?: string, format?: string, 'x-calculated'?: boolean }
+type DataFairField = { key: string, type?: string, format?: string, separator?: string, 'x-calculated'?: boolean }
 type DataFairDataset = {
   id: string
   slug?: string
@@ -21,10 +22,16 @@ type DataFairDataset = {
 }
 type LinesPage = { results?: Record<string, unknown>[], next?: string, total?: number }
 type Column = { source: string, key: string, type: string, isString: boolean }
+type InsertValue = Record<string, string | number | boolean | null>
 
-const MASK = '********'
-const PAGE_SIZE = 10_000
-const LOG_EVERY = 100_000
+// data-fair accepts up to 10 000 lines per page, but a page of wide lines can weigh
+// tens of MB: smaller pages are cheaper to retry
+const PAGE_SIZE = 5_000
+const PAGE_TIMEOUT = 300_000
+const PAGE_ATTEMPTS = 4
+// one INSERT per batch: ClickHouse writes one part per INSERT, it prefers few large ones
+const BATCH_MAX_ROWS = 100_000
+const BATCH_MAX_BYTES = 16 * 1024 * 1024
 
 const dataFairApiKey = (catalogConfig: ClickHouseConfig, secrets: Record<string, string>): string | undefined => {
   if (catalogConfig.dataFairApiKey === MASK) return secrets.dataFairApiKey
@@ -51,9 +58,14 @@ const sanitizeKey = (key: string, used: Set<string>): string => {
   return candidate
 }
 
+/**
+ * Date-times are stored as UTC instants, data-fair gives them with their offset.
+ * A multi-valued field (with a separator) is read as the joined string ("2021; 2022").
+ */
 const clickHouseColumnType = (field: DataFairField): string => {
+  if (field.separator) return 'Nullable(String)'
   if (field.format === 'date') return 'Nullable(Date32)'
-  if (field.format === 'date-time') return 'Nullable(DateTime64(3))'
+  if (field.format === 'date-time') return "Nullable(DateTime64(3, 'UTC'))"
   if (field.type === 'integer') return 'Nullable(Int64)'
   if (field.type === 'number') return 'Nullable(Float64)'
   if (field.type === 'boolean') return 'Nullable(Bool)'
@@ -82,37 +94,108 @@ const tableNameFromDataset = (dataset: DataFairDataset): string => {
   return name || 'dataset'
 }
 
-const datasetLinesUrl = (dataset: DataFairDataset, fields: DataFairField[]): string => {
+const datasetLinesUrl = (dataset: DataFairDataset, fields: DataFairField[]): URL => {
   if (!dataset.href) throw new Error(`Dataset ${dataset.id} has no API URL`)
   const url = new URL(`${dataset.href.replace(/\/+$/, '')}/lines`)
   url.searchParams.set('size', String(PAGE_SIZE))
   url.searchParams.set('format', 'json')
   url.searchParams.set('select', fields.map(field => field.key).join(','))
-  return url.href
+  return url
 }
 
-const fetchLines = async (catalogConfig: ClickHouseConfig, secrets: Record<string, string>, url: string): Promise<LinesPage> => {
-  const headers: Record<string, string> = { accept: 'application/json' }
-  const apiKey = dataFairApiKey(catalogConfig, secrets)
-  if (apiKey) headers['x-apiKey'] = apiKey
-
-  let response: Response
-  try {
-    response = await fetch(url, { headers, signal: AbortSignal.timeout(300_000) })
-  } catch (err) {
-    throw new Error(`Failed to read the dataset from Data Fair: ${(err as Error).message}`, { cause: err })
+class HttpStatusError extends Error {
+  status: number
+  constructor (message: string, status: number) {
+    super(message)
+    this.status = status
   }
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Delays of the publication, shortened by the tests. */
+export const timing = { retryDelay: 2_000 }
+
+const fetchLinesOnce = async (apiKey: string | undefined, url: string): Promise<{ page: LinesPage, bytes: number }> => {
+  const headers: Record<string, string> = { accept: 'application/json' }
+  if (apiKey) headers['x-apiKey'] = apiKey
+  // a redirection could send the API key to another host
+  const response = await fetch(url, { headers, redirect: apiKey ? 'error' : 'follow', signal: AbortSignal.timeout(PAGE_TIMEOUT) })
   if (!response.ok) {
     const body = await response.text().catch(() => '')
     const hint = response.status === 401 || response.status === 403
       ? ' The dataset is not publicly readable: set a Data Fair API key in the catalog configuration to publish private datasets.'
       : ''
-    throw new Error(`Data Fair returned HTTP ${response.status} for ${url}: ${body.slice(0, 500)}${hint}`)
+    throw new HttpStatusError(`Data Fair returned HTTP ${response.status} for ${url}: ${body.slice(0, 500)}${hint}`, response.status)
   }
+  const text = await response.text()
   try {
-    return await response.json() as LinesPage
+    return { page: JSON.parse(text) as LinesPage, bytes: text.length }
   } catch (err) {
-    throw new Error(`Invalid JSON response from Data Fair for ${url}`, { cause: err })
+    // a connection cut in the middle of the body can still end as a "complete" response
+    throw new Error(`Invalid or truncated JSON response from Data Fair for ${url} (${text.length} characters)`, { cause: err })
+  }
+}
+
+/**
+ * Read one page of lines. Network errors, timeouts, truncated bodies, 429 and
+ * 5xx answers are retried: a next link of the lines API reads the same page again.
+ */
+const fetchLines = async (apiKey: string | undefined, url: string, log: LogFunctions): Promise<{ page: LinesPage, bytes: number }> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetchLinesOnce(apiKey, url)
+    } catch (err: any) {
+      const retryable = !(err instanceof HttpStatusError) || err.status === 429 || err.status >= 500
+      if (!retryable || attempt >= PAGE_ATTEMPTS) {
+        if (err instanceof HttpStatusError || err.message?.startsWith('Invalid or truncated')) throw err
+        throw new Error(`Failed to read the dataset from Data Fair: ${err.message}`, { cause: err })
+      }
+      await log.warning(`Reading a page of the dataset failed (attempt ${attempt}/${PAGE_ATTEMPTS}), retrying: ${err.message}`)
+      await sleep(timing.retryDelay * attempt)
+    }
+  }
+}
+
+/** Convert a data-fair line into the JSONEachRow value of the table. */
+const toInsertValue = (row: Record<string, unknown>, columns: Column[]): InsertValue => {
+  const value: InsertValue = {}
+  for (const column of columns) {
+    const cell = row[column.source]
+    if (cell === null || cell === undefined) {
+      value[column.key] = null
+    } else if (cell === '' && !column.isString) {
+      // Data Fair may serialize an empty date or number as an empty string.
+      value[column.key] = null
+    } else if (typeof cell === 'object') {
+      value[column.key] = JSON.stringify(cell)
+    } else if (column.isString) {
+      value[column.key] = String(cell)
+    } else {
+      value[column.key] = cell as string | number | boolean
+    }
+  }
+  return value
+}
+
+/**
+ * Page through the Data Fair lines API. The API key is only sent to the origin
+ * of the dataset, and the next links must stay on it.
+ */
+async function * datasetPages (
+  apiKey: string | undefined,
+  firstUrl: URL,
+  log: LogFunctions
+): AsyncGenerator<{ page: LinesPage, bytes: number }> {
+  let next: string | undefined = firstUrl.href
+  while (next) {
+    const { page, bytes } = await fetchLines(apiKey, next, log)
+    if (!Array.isArray(page.results)) throw new Error(`Unexpected Data Fair lines response for ${next}`)
+    yield { page, bytes }
+    if (!page.next || page.results.length === 0) break
+    const nextUrl: URL = new URL(page.next, next)
+    if (nextUrl.origin !== firstUrl.origin) throw new Error(`Refusing to follow a next link outside of ${firstUrl.origin}: ${nextUrl.origin}`)
+    next = nextUrl.href
   }
 }
 
@@ -141,44 +224,18 @@ const uniqueTableName = async (client: ClickHouseClient, database: string, base:
   return name
 }
 
-const tempTableName = () => `__df_tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+const randomSuffix = () => `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 
 const createTable = async (client: ClickHouseClient, database: string, table: string, columns: Column[]) => {
   const ddl = columns.map(column => `${quoteIdentifier(column.key)} ${column.type}`).join(', ')
   await client.command({
-    query: `CREATE TABLE ${quoteIdentifier(database)}.${quoteIdentifier(table)} (${ddl}) ENGINE = MergeTree ORDER BY tuple()`
+    query: `CREATE TABLE ${qualifiedName(database, table)} (${ddl}) ENGINE = MergeTree ORDER BY tuple()`
   })
 }
 
-const insertRows = async (
-  client: ClickHouseClient,
-  database: string,
-  table: string,
-  columns: Column[],
-  rows: Record<string, unknown>[]
-) => {
-  if (rows.length === 0) return
-  const values = rows.map(row => {
-    const value: Record<string, string | number | boolean | null> = {}
-    for (const column of columns) {
-      const cell = row[column.source]
-      if (cell === null || cell === undefined) {
-        value[column.key] = null
-      } else if (cell === '' && !column.isString) {
-        // Data Fair may serialize an empty date or number as an empty string.
-        value[column.key] = null
-      } else if (typeof cell === 'object') {
-        value[column.key] = JSON.stringify(cell)
-      } else if (column.isString) {
-        value[column.key] = String(cell)
-      } else {
-        value[column.key] = cell as string | number | boolean
-      }
-    }
-    return value
-  })
+const insertBatch = async (client: ClickHouseClient, database: string, table: string, values: InsertValue[]) => {
   await client.insert({
-    table: `${quoteIdentifier(database)}.${quoteIdentifier(table)}`,
+    table: qualifiedName(database, table),
     values,
     format: 'JSONEachRow',
     clickhouse_settings: { date_time_input_format: 'best_effort' }
@@ -186,61 +243,98 @@ const insertRows = async (
 }
 
 /**
- * Page through the Data Fair lines API and insert each page in the temporary
- * table. A failure at any point leaves the previous table untouched.
+ * Copy the dataset into the temporary table, in batches of pages.
+ *
+ * Each batch is a complete INSERT request: a single INSERT streamed while the
+ * pages are read would stay silent while data-fair answers a slow page, and
+ * ClickHouse closes a silent connection after its receive timeout (30 s).
+ * The next pages are read while the previous batch is inserted.
  */
 const copyDataset = async (
   client: ClickHouseClient,
-  catalogConfig: ClickHouseConfig,
-  secrets: Record<string, string>,
-  url: string,
+  apiKey: string | undefined,
+  url: URL,
   columns: Column[],
   database: string,
   tempTable: string,
-  log: { info: (msg: string) => Promise<void> }
+  log: LogFunctions
 ): Promise<number> => {
-  let next: string | undefined = url
-  let total = 0
-  let lastLogged = 0
-  while (next) {
-    const page = await fetchLines(catalogConfig, secrets, next)
-    if (!Array.isArray(page.results)) throw new Error(`Unexpected Data Fair lines response for ${next}`)
-    await insertRows(client, database, tempTable, columns, page.results)
-    total += page.results.length
-    if (total - lastLogged >= LOG_EVERY) {
-      await log.info(`Copied ${total} rows from Data Fair`)
-      lastLogged = total
-    }
-    next = page.next ? new URL(page.next, next).href : undefined
+  let copied = 0
+  let read = 0
+  let total: number | undefined
+  let batch: InsertValue[] = []
+  let batchBytes = 0
+  let inserting: Promise<void> = Promise.resolve()
+  let insertError: unknown
+
+  const flush = async () => {
+    await inserting
+    if (insertError) throw insertError
+    if (batch.length === 0) return
+    const values = batch
+    batch = []
+    batchBytes = 0
+    inserting = insertBatch(client, database, tempTable, values)
+      .then(async () => {
+        copied += values.length
+        if (total !== undefined) await log.progress('copy', copied, total)
+      })
+      .catch((err) => { insertError = err })
   }
-  return total
+
+  for await (const { page, bytes } of datasetPages(apiKey, url, log)) {
+    if (total === undefined) {
+      total = page.total ?? 0
+      await log.task('copy', 'Copying the dataset lines', total)
+    }
+    for (const row of page.results!) batch.push(toInsertValue(row, columns))
+    read += page.results!.length
+    batchBytes += bytes
+    if (batch.length >= BATCH_MAX_ROWS || batchBytes >= BATCH_MAX_BYTES) await flush()
+  }
+  await flush()
+  await inserting
+  if (insertError) throw insertError
+  if (copied !== read) throw new Error(`Only ${copied} of ${read} lines were inserted`)
+  return copied
 }
 
+/**
+ * Swap the copied table into place.
+ * EXCHANGE TABLES is atomic (Atomic and Replicated databases, the default ones,
+ * and ClickHouse Cloud). The other database engines fall back on a RENAME of
+ * both tables, which leaves a short window without the table.
+ */
 const finalizeTable = async (
   client: ClickHouseClient,
   database: string,
   temp: string,
   table: string,
   replace: boolean,
-  log: { warning: (msg: string) => Promise<void> }
+  log: LogFunctions
 ) => {
-  const exists = await tableExists(client, database, table)
-  if (!exists) {
-    await client.command({
-      query: `RENAME TABLE ${quoteIdentifier(database)}.${quoteIdentifier(temp)} TO ${quoteIdentifier(database)}.${quoteIdentifier(table)}`
-    })
+  if (!await tableExists(client, database, table)) {
+    await client.command({ query: `RENAME TABLE ${qualifiedName(database, temp)} TO ${qualifiedName(database, table)}` })
     return
   }
   if (!replace) throw new Error(`Table already exists: ${database}.${table}`)
 
-  const backup = `__df_old_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-  await client.command({
-    query: `RENAME TABLE ${quoteIdentifier(database)}.${quoteIdentifier(table)} TO ${quoteIdentifier(database)}.${quoteIdentifier(backup)}, ${quoteIdentifier(database)}.${quoteIdentifier(temp)} TO ${quoteIdentifier(database)}.${quoteIdentifier(table)}`
-  })
+  // after the swap, the temporary name holds the replaced table
+  let old = temp
   try {
-    await client.command({ query: `DROP TABLE IF EXISTS ${quoteIdentifier(database)}.${quoteIdentifier(backup)}` })
+    await client.command({ query: `EXCHANGE TABLES ${qualifiedName(database, temp)} AND ${qualifiedName(database, table)}` })
+  } catch (err: any) {
+    // NOT_IMPLEMENTED: the database engine does not support EXCHANGE
+    if (err?.code !== '48') throw err
+    old = `${OLD_TABLE_PREFIX}${randomSuffix()}`
+    await client.command({
+      query: `RENAME TABLE ${qualifiedName(database, table)} TO ${qualifiedName(database, old)}, ${qualifiedName(database, temp)} TO ${qualifiedName(database, table)}`
+    })
+  }
+  try {
+    await client.command({ query: `DROP TABLE IF EXISTS ${qualifiedName(database, old)}` })
   } catch (err) {
-    await log.warning(`Could not drop the replaced table ${database}.${backup}: ${(err as Error).message}`)
+    await log.warning(`Could not drop the replaced table ${database}.${old}: ${(err as Error).message}`)
   }
 }
 
@@ -252,12 +346,13 @@ const finalizeTable = async (
  * - replaceResource: replace the selected table
  *
  * Rows are read from the Data Fair lines API. The dataset is copied into a
- * temporary MergeTree table and renamed into place only when every page has
+ * temporary MergeTree table and swapped into place only when every page has
  * been inserted, so a failed publication never truncates the previous table.
  */
 export const publishDataset = async (context: PublishDatasetContext<ClickHouseConfig, ClickHouseCapabilities>): ReturnType<CatalogPlugin['publishDataset']> => {
   const { catalogConfig, secrets, dataset, publication, log } = context
   const dataFairDataset = dataset as DataFairDataset
+  if (dataFairDataset.isMetaOnly) throw new Error('The dataset has metadata only, it has no data to publish')
   const fields = (dataFairDataset.schema ?? []).filter(field => field.key && !field['x-calculated'])
   if (fields.length === 0) throw new Error('The dataset has no fields to publish')
   const columns = buildColumns(fields)
@@ -275,6 +370,7 @@ export const publishDataset = async (context: PublishDatasetContext<ClickHouseCo
   } else {
     throw new Error(`Unsupported publication action: ${publication.action}`)
   }
+  assertDatabaseAllowed(catalogConfig, database)
 
   const url = datasetLinesUrl(dataFairDataset, fields)
   await log.step(`Publishing ${dataFairDataset.title} to ClickHouse`)
@@ -283,21 +379,20 @@ export const publishDataset = async (context: PublishDatasetContext<ClickHouseCo
     if (!await databaseExists(client, database)) throw new Error(`Database not found: ${database}`)
     if (!replace) table = await uniqueTableName(client, database, table)
 
-    const temp = tempTableName()
+    const temp = `${TEMP_TABLE_PREFIX}${randomSuffix()}`
     let tempCreated = false
     let finalized = false
     try {
       await createTable(client, database, temp, columns)
       tempCreated = true
-      const rowCount = await copyDataset(client, catalogConfig, secrets, url, columns, database, temp, log)
+      const rowCount = await copyDataset(client, dataFairApiKey(catalogConfig, secrets), url, columns, database, temp, log)
       await finalizeTable(client, database, temp, table, replace, log)
       finalized = true
       await log.info(`Published ${rowCount} rows to ${database}.${table}`)
     } finally {
       if (tempCreated && !finalized) {
-        await client.command({
-          query: `DROP TABLE IF EXISTS ${quoteIdentifier(database)}.${quoteIdentifier(temp)}`
-        }).catch((err) => console.error(`Could not drop the temporary table ${database}.${temp}`, err))
+        await client.command({ query: `DROP TABLE IF EXISTS ${qualifiedName(database, temp)}` })
+          .catch((err) => log.warning(`Could not drop the temporary table ${database}.${temp}: ${err.message}`))
       }
     }
 
@@ -308,16 +403,21 @@ export const publishDataset = async (context: PublishDatasetContext<ClickHouseCo
   }, { timeout: 0 })
 }
 
-/** Drop the table created by a publication. */
-export const deletePublication = async ({ catalogConfig, secrets, folderId, resourceId }: DeletePublicationContext<ClickHouseConfig>): ReturnType<CatalogPlugin['deletePublication']> => {
+/**
+ * Drop the table of the publication. After its first run, a publication always
+ * targets its table (the catalogs service turns createResource into
+ * replaceResource), so deleting it drops the table, also a table that existed
+ * before and was replaced by the publication.
+ */
+export const deletePublication = async ({ catalogConfig, secrets, folderId, resourceId, log }: DeletePublicationContext<ClickHouseConfig>): ReturnType<CatalogPlugin['deletePublication']> => {
   if (!resourceId) {
     if (folderId) throw new Error('ClickHouse publications do not create databases')
     throw new Error('No remote resource to delete')
   }
   const [database, table] = resourceParts(resourceId)
+  assertDatabaseAllowed(catalogConfig, database)
   await withClickHouseClient(catalogConfig, secrets, async (client) => {
-    await client.command({
-      query: `DROP TABLE IF EXISTS ${quoteIdentifier(database)}.${quoteIdentifier(table)}`
-    })
+    await client.command({ query: `DROP TABLE IF EXISTS ${qualifiedName(database, table)}` })
   })
+  await log.info(`Dropped the table ${database}.${table}`)
 }
